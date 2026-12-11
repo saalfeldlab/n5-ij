@@ -41,6 +41,7 @@ import net.imglib2.util.Pair;
 import net.imglib2.util.Util;
 import net.imglib2.util.ValuePair;
 import net.imglib2.view.fluent.RandomAccessibleIntervalView.Extension;
+import org.janelia.saalfeldlab.n5.universe.factory.N5Location;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 
 import org.janelia.saalfeldlab.n5.Compression;
@@ -49,7 +50,6 @@ import org.janelia.saalfeldlab.n5.GzipCompression;
 import org.janelia.saalfeldlab.n5.Lz4Compression;
 import org.janelia.saalfeldlab.n5.N5Exception;
 import org.janelia.saalfeldlab.n5.N5Reader;
-import org.janelia.saalfeldlab.n5.N5URI;
 import org.janelia.saalfeldlab.n5.N5Writer;
 import org.janelia.saalfeldlab.n5.RawCompression;
 import org.janelia.saalfeldlab.n5.XzCompression;
@@ -70,7 +70,7 @@ import org.janelia.saalfeldlab.n5.parse.BlockSizeParsers.DOWNSAMPLE_POLICY;
 import org.janelia.saalfeldlab.n5.parse.BlockSizeParsers.DownsampledBlockParser;
 import org.janelia.saalfeldlab.n5.ui.N5MetadataSpecDialog;
 import org.janelia.saalfeldlab.n5.universe.N5Factory;
-import org.janelia.saalfeldlab.n5.universe.StorageFormat;
+import org.janelia.saalfeldlab.n5.universe.factory.StorageFormat;
 import org.janelia.saalfeldlab.n5.universe.metadata.AbstractN5DatasetMetadata;
 import org.janelia.saalfeldlab.n5.universe.metadata.MetadataUtils;
 import org.janelia.saalfeldlab.n5.universe.metadata.N5CosemMetadata;
@@ -86,6 +86,7 @@ import org.janelia.saalfeldlab.n5.universe.metadata.SpatialMetadataGroup;
 import org.janelia.saalfeldlab.n5.universe.metadata.axes.Axis;
 import org.janelia.saalfeldlab.n5.universe.metadata.axes.AxisMetadata;
 import org.janelia.saalfeldlab.n5.universe.metadata.axes.AxisUtils;
+import org.janelia.saalfeldlab.n5.universe.metadata.axes.CoordinateSystem;
 import org.janelia.saalfeldlab.n5.universe.metadata.ome.ngff.NgffSingleScaleAxesMetadata;
 import org.janelia.saalfeldlab.n5.universe.metadata.ome.ngff.OmeNgffMetadata;
 import org.janelia.saalfeldlab.n5.universe.metadata.ome.ngff.OmeNgffMetadataParser;
@@ -120,10 +121,12 @@ import net.imglib2.realtransform.AffineGet;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.realtransform.RealViews;
 import net.imglib2.realtransform.ScaleAndTranslation;
+import net.imglib2.converter.Converters;
 import net.imglib2.type.NativeType;
 import net.imglib2.type.numeric.ARGBType;
 import net.imglib2.type.numeric.NumericType;
 import net.imglib2.type.numeric.RealType;
+import net.imglib2.type.numeric.integer.UnsignedByteType;
 import net.imglib2.view.Views;
 
 @Plugin(type = Command.class, menuPath = "File>Save As>HDF5/N5/Zarr/OME-NGFF ...", description = "Save the current image as a new dataset or multi-scale pyramid.")
@@ -144,6 +147,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 	public static final String IJ_PROPERTY_DOWNSAMPLE_POLICY = "N5-DOWNSAMPLE-POLICY";
 	private static final String IJ_PROPERTY_DO_NOT_WARN = "N5-SKIP-OVERWRITE-SKIP-WARNING";
+	private static final String IJ_PROPERTY_REPORT_WRITE_TIME = "N5-REPORT-WRITE-TIME";
 
 	public static enum DOWNSAMPLE_METHOD {
 		Sample, Average
@@ -155,6 +159,13 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 	public static final String DOWN_AVERAGE = "Average";
 
 	public static final String NONE = "None";
+
+	/**
+	 * Name of the coordinate system that OME-Zarr 0.6 multiscales datasets are
+	 * transformed into. Versions before 0.6 have no named spaces and store their
+	 * axes in a top-level "axes" array instead.
+	 */
+	public static final String OME_NGFF_OUTPUT_SPACE = "physical";
 
 	@Parameter
 	private LogService log;
@@ -227,6 +238,10 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 			description = "Writes multiple resolutions if allowed by the choice of metadata (ImageJ and None do not).")
 	private boolean createPyramidIfPossible = true;
 
+	@Parameter(label = "Force 5D OME-Zarr",
+			description = "Always writes 5D arrays, adding singleton dimensions if needed. Used only for OME-Zarr metadata, ignored otherwise.")
+	private boolean force5d = false;
+
 	@Parameter(label = "Downsampling method", style = "listBox", choices = {DOWN_SAMPLE, DOWN_AVERAGE})
 	private String downsampleMethod = DOWN_SAMPLE;
 
@@ -247,6 +262,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 			style = "listBox",
 			description = "The style for metadata to be stored in the exported N5.",
 			choices = {
+					N5Importer.MetadataOmeZarrV06Key,
 					N5Importer.MetadataOmeZarrV05Key,
 					N5Importer.MetadataOmeZarrV04Key,
 					N5Importer.MetadataImageJKey,
@@ -288,11 +304,15 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 	private double[] currentResolution;
 
+	private double[] baseTranslation;
+
 	// the translation introduced by the downsampling method at the current
 	// scale level
 	private double[] currentTranslation;
 
 	private boolean singletonZ;
+	
+	private Boolean reportWriteTime = null;
 
 	private N5DatasetMetadata currentChannelMetadata;
 
@@ -320,6 +340,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		styles.put(N5Importer.MetadataOmeZarrKey, new OmeNgffMetadataParser());
 		styles.put(N5Importer.MetadataOmeZarrV04Key, new OmeNgffMetadataParser());
 		styles.put(N5Importer.MetadataOmeZarrV05Key, new OmeNgffMetadataParser());
+		styles.put(N5Importer.MetadataOmeZarrV06Key, new OmeNgffMetadataParser());
 		styles.put(N5Importer.MetadataN5ViewerKey, new N5SingleScaleMetadataParser());
 		styles.put(N5Importer.MetadataN5CosemKey, new N5CosemMetadataParser());
 		styles.put(N5Importer.MetadataImageJKey, new ImagePlusLegacyMetadataParser());
@@ -432,10 +453,20 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		this.compressionArg = compression;
 	}
 
+	public void setForce5d(boolean force5d) {
+
+		this.force5d = force5d;
+	}
+
+	public void setReportTime(boolean reportWriteTime) {
+
+		this.reportWriteTime = reportWriteTime;
+	}
+
 	private static StorageFormat formatToEnum( String format ) {
 		switch(format) {
 			case(N5ScalePyramidExporter.ZARR3_FORMAT):
-				return StorageFormat.ZARR;
+				return StorageFormat.ZARR3;
 			case(N5ScalePyramidExporter.ZARR2_FORMAT):
 				return StorageFormat.ZARR2;
 			case(N5ScalePyramidExporter.N5_FORMAT):
@@ -486,7 +517,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 	 */
 	public static String containerRootWithFormatPrefix(final String containerRoot, final String storageFormat, final boolean showWarning) {
 
-		final StorageFormat uriFormat = StorageFormat.getStorageFromNestedScheme(containerRoot).getA();
+		final StorageFormat uriFormat = N5Location.of(containerRoot).explicitFormat();
 		if (storageFormat.equals(AUTO_FORMAT)) {
 			// "Auto" in dropdown means infer from uri, so return the uri as is
 			return containerRoot;
@@ -496,7 +527,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 			final StorageFormat dropdownFormat = formatToEnum(storageFormat);
 			if (uriFormat == null) {
 				// add the format prefix to the uri
-				return dropdownFormat.toString().toLowerCase() + ":" + containerRoot;
+				return dropdownFormat.scheme() + ":" + containerRoot;
 			}
 
 			// check that uri format and dropdown format are consistent.
@@ -528,12 +559,16 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		if (rootWithFormatPrefix == null)
 			return;
 
+		// report the write time?
+		// sets the field
+		reportWriteTime();
+
 		/**
 		 * If writing into the container root, prompt for an overwrite warning
 		 * only if the container exists before being created by the N5Writer below.
 		 */
 		boolean doGroupExistsWarning = true;
-		if( N5URI.normalizeGroupPath(dataset).isEmpty()) {
+		if( MetadataUtils.normalizeGroupPath(dataset).isEmpty()) {
 
 			try (final N5Reader n5Reader = new N5Factory().openReader(rootWithFormatPrefix)) {
 
@@ -577,6 +612,9 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 			baseResolution = new double[totalNumDims];
 			fillResolution(baseMetadata, baseResolution);
 
+			baseTranslation = new double[totalNumDims];
+			fillTranslation(baseMetadata, baseTranslation);
+
 			// channel splitting may modify currentBlockSize, currentAbsoluteDownsampling, and channelMetadata
 			final List<RandomAccessibleInterval<T>> channelImgs = splitChannels(currentChannelMetadata, baseImg);
 			for (int c = 0; c < channelImgs.size(); c++) {
@@ -599,13 +637,15 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 				Arrays.fill(currentResolution, 1.0); // Initialize with default
 				System.arraycopy(baseResolution, 0, currentResolution, 0, nd);
 
+				currentTranslation = new double[nd];
+				System.arraycopy(baseTranslation, 0, currentTranslation, 0, nd);
+
 				currentBlockSize = new int[nd];
 				if (baseShardSizes != null) {
 					currentShardSize = new int[nd];
 				}
 
 				final N multiscaleMetadata = initializeMultiscaleMetadata((M)currentMetadata, channelDataset);
-				currentTranslation = new double[nd];
 
 				// write scale levels
 				final int numScales = computeScales ? baseBlockSizes.length : 1;
@@ -766,14 +806,16 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 				metadataStyle.equals(N5Importer.MetadataN5CosemKey) ||
 				metadataStyle.equals(N5Importer.MetadataOmeZarrKey) ||
 				metadataStyle.equals(N5Importer.MetadataOmeZarrV04Key) ||
-				metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key);
+				metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key) ||
+				metadataStyle.equals(N5Importer.MetadataOmeZarrV06Key);
 	}
 
 	protected boolean is5dMetadata() {
 
 		return metadataStyle.equals(N5Importer.MetadataOmeZarrKey) ||
 				metadataStyle.equals(N5Importer.MetadataOmeZarrV04Key) ||
-				metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key);
+				metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key) ||
+				metadataStyle.equals(N5Importer.MetadataOmeZarrV06Key);
 	}
 
 	protected boolean isOmeZarr() {
@@ -783,7 +825,35 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		// this method is different
 		return metadataStyle.equals(N5Importer.MetadataOmeZarrKey) ||
 				metadataStyle.equals(N5Importer.MetadataOmeZarrV04Key) ||
-				metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key);
+				metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key) ||
+				metadataStyle.equals(N5Importer.MetadataOmeZarrV06Key);
+	}
+
+	/**
+	 * The OME-NGFF version the current {@link #metadataStyle} writes.
+	 * <p>
+	 * The multiscales group and the per-scale datasets below it are built at
+	 * different times - the scales while they are written, the group once they all
+	 * are - but must agree on the version, since it determines both how the group
+	 * stores its axes and how each dataset stores its transformations. Both derive
+	 * it here so they cannot disagree.
+	 *
+	 * @return the version string, "0.4" for any style that is not OME-Zarr
+	 */
+	protected String ngffVersion() {
+
+		if (metadataStyle.equals(N5Importer.MetadataOmeZarrV06Key))
+			return "0.6";
+
+		if (metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key))
+			return "0.5";
+
+		return "0.4";
+	}
+
+	protected boolean isRgb() {
+
+		return image != null && image.getType() == ImagePlus.COLOR_RGB;
 	}
 
 	@SuppressWarnings("unchecked")
@@ -801,8 +871,10 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 		if (impMeta != null)
 			try {
+				if (impMeta instanceof Ngff5dToImagePlus)
+					((Ngff5dToImagePlus)impMeta).setForce5d(force5d);
 				return (M)impMeta.readMetadata(image);
-			} catch (IOException e) { }
+			} catch (IOException e) {}
 
 		return null;
 	}
@@ -855,15 +927,22 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		if (multiscaleMetadata instanceof OmeNgffMultiScaleMetadataMutable) {
 			final OmeNgffMultiScaleMetadataMutable ms = (OmeNgffMultiScaleMetadataMutable)multiscaleMetadata;
 
-			String version = "0.4";
-			if (metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key)) {
-				version = "0.5";
-			}
+			final String version = ngffVersion();
 
-			final OmeNgffMultiScaleMetadata meta = new OmeNgffMultiScaleMetadata(ms.getAxes().length,
+			final Axis[] axes = ms.getAxes(); // TODO validate and pad axes
+
+			// 0.6 carries the axes in a named coordinate system rather than in a
+			// top-level "axes" array. MultiscalesAdapter only serializes
+			// "coordinateSystems" when this is non-null, so earlier versions must
+			// leave it unset.
+			final CoordinateSystem[] coordinateSystems = version.equals("0.6")
+					? new CoordinateSystem[]{new CoordinateSystem(OME_NGFF_OUTPUT_SPACE, axes)}
+					: null;
+
+			final OmeNgffMultiScaleMetadata meta = new OmeNgffMultiScaleMetadata(axes.length,
 					path, path, downsampleMethod, version,
-					ms.getAxes(), // TODO validate and pad axes
-					ms.getDatasets(), ms.coordinateTransformations, null, ms.metadata);
+					axes,
+					ms.getDatasets(), coordinateSystems, ms.coordinateTransformations, null, ms.metadata);
 
 			return ((N)new OmeNgffMetadata(path, new OmeNgffMultiScaleMetadata[]{meta}));
 
@@ -880,24 +959,54 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		}
 
 		if (baseMetadata.getClass().equals(N5SingleScaleMetadata.class)) {
-			final double[] res = ((N5SingleScaleMetadata)baseMetadata).getPixelResolution();
-			final int nd = res.length < resolution.length ? res.length : resolution.length;
-			System.arraycopy(res, 0, resolution, 0, nd);
+			safeCopy(((N5SingleScaleMetadata)baseMetadata).getPixelResolution(), resolution);
 		} else if (baseMetadata instanceof N5CosemMetadata) {
-			final double[] res = ((N5CosemMetadata)baseMetadata).getCosemTransform().scale;
-			final int nd = res.length < resolution.length ? res.length : resolution.length;
-			System.arraycopy(res, 0, resolution, 0, nd);
+			safeCopy(((N5CosemMetadata)baseMetadata).getCosemTransform().scale, resolution);
 		} else if (baseMetadata instanceof NgffSingleScaleAxesMetadata) {
-			final double[] res = ((NgffSingleScaleAxesMetadata)baseMetadata).getScale();
-			final int nd = res.length < resolution.length ? res.length : resolution.length;
-			System.arraycopy(res, 0, resolution, 0, nd);
+			safeCopy(((NgffSingleScaleAxesMetadata)baseMetadata).getScale(), resolution);
 		} else if (baseMetadata instanceof SpatialMetadata) {
 			final AffineGet affine = ((SpatialMetadata)baseMetadata).spatialTransform();
 			final int nd = affine.numTargetDimensions();
 			for (int i = 0; i < nd; i++)
 				resolution[i] = affine.get(i, i);
-		} else
-			Arrays.fill(resolution, 1);
+		}
+	}
+
+	protected <M extends N5DatasetMetadata> void fillTranslation(final M baseMetadata, final double[] translation) {
+
+		Arrays.fill(translation, 0);
+		if (baseMetadata == null) {
+			return;
+		}
+
+		if (baseMetadata.getClass().equals(N5SingleScaleMetadata.class)) {
+			safeCopy(((N5SingleScaleMetadata)baseMetadata).getOffset(), translation);
+		} else if (baseMetadata instanceof N5CosemMetadata) {
+			safeCopy(((N5CosemMetadata)baseMetadata).getCosemTransform().translate, translation);
+		} else if (baseMetadata instanceof NgffSingleScaleAxesMetadata) {
+			safeCopy(((NgffSingleScaleAxesMetadata)baseMetadata).getTranslation(), translation);
+		} else if (baseMetadata instanceof SpatialMetadata) {
+			final AffineGet affine = ((SpatialMetadata)baseMetadata).spatialTransform();
+			final int nd = affine.numTargetDimensions();
+			for (int i = 0; i < nd; i++)
+				translation[i] = affine.get(i, i+1);
+		}
+	}
+
+	/**
+	 * Copies src to dest, taking a number of elements equal to the smaller of the
+	 * two arrays.
+	 *
+	 * @param src  source array
+	 * @param dest destination array
+	 */
+	protected void safeCopy(double[] src, double[] dest) {
+
+		if (src == null)
+			return;
+
+		final int nd = src.length < dest.length ? src.length : dest.length;
+		System.arraycopy(src, 0, dest, 0, nd);
 	}
 
 	protected <M extends N5DatasetMetadata> M metadataForThisScale(final String newPath,
@@ -1084,14 +1193,23 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 		// get the image
 		RandomAccessibleInterval<T> baseImg;
-		if( isOmeZarr()) {
-			// OME-Zarr 0.4 and 0.5 require that images be 5d ordered XYZCT
-			// with singleton dimensions if necessary
-			baseImg = N5IJUtils.toImgXYCZT(image); 	// XYCZT
-			singletonZ = baseImg.dimension(3) <= 1;
-			baseImg = Views.permute(baseImg, 2, 3); // XYZCT
-		}
-		else if (image.getType() == ImagePlus.COLOR_RGB)
+		if (isOmeZarr()) {
+			singletonZ = image.getNSlices() <= 1;
+			if (isRgb()) {
+				// OME-Zarr has no packed-RGB type, so the components become a channel axis
+				baseImg = (RandomAccessibleInterval<T>)rgbChannelImage();
+			} else if (force5d) {
+				// OME-Zarr requires 5D XYZCT with singleton dims padded in
+				baseImg = N5IJUtils.toImgXYCZT(image); // XYCZT
+				baseImg = Views.permute(baseImg, 2, 3); // XYZCT
+			} else {
+				// Reduced-dim path: VirtualStackAdapter gives XYCZ when both c and z are present;
+				// permute dims 2 and 3 to get XYZC so axis order matches the metadata.
+				baseImg = (RandomAccessibleInterval<T>)VirtualStackAdapter.wrap(image);
+				if (image.getNChannels() > 1 && image.getNSlices() > 1)
+					baseImg = Views.permute(baseImg, 2, 3); // XYCZ → XYZC
+			}
+		} else if (image.getType() == ImagePlus.COLOR_RGB)
 			baseImg = (RandomAccessibleInterval<T>)(N5IJUtils.wrapRgbAsInt(image));
 		else
 			baseImg = (RandomAccessibleInterval<T>)VirtualStackAdapter.wrap(image);
@@ -1100,13 +1218,55 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 	}
 
 	/**
+	 * Splits this exporter's RGB {@link ImagePlus} into one {@link UnsignedByteType}
+	 * dimension per colour component, in the axis order the OME-Zarr metadata uses.
+	 * <p>
+	 * ImageJ stores an RGB image as a single packed 32-bit channel, which
+	 * {@link VirtualStackAdapter#wrap} surfaces as {@link ARGBType} with
+	 * {@code getNChannels() == 1} - so the wrapped image has no channel dimension at
+	 * all. OME-Zarr has no packed-RGB data type, so the components are split out onto
+	 * a real channel axis instead. Alpha is dropped: ImageJ RGB images carry no
+	 * meaningful alpha, and a constant fourth channel only adds noise.
+	 *
+	 * @return the image as XY[Z]C[T], or XYZCT when {@code force5d} is set
+	 */
+	protected RandomAccessibleInterval<UnsignedByteType> rgbChannelImage() {
+
+		// VirtualStackAdapter drops singleton C/Z/T, and C is always singleton for RGB,
+		// so this is XY[Z][T].
+		final RandomAccessibleInterval<ARGBType> argb = VirtualStackAdapter.wrapRGBA(image);
+
+		// argbChannels appends the channel dimension last, giving XY[Z][T]C ...
+		RandomAccessibleInterval<UnsignedByteType> img = Converters.argbChannels(argb, ImageplusMetadata.RGB_CHANNELS);
+
+		// ... so when there is a time axis the channel has to move ahead of it: XY[Z]CT
+		if (image.getNFrames() > 1) {
+			final int nd = img.numDimensions();
+			img = Views.permute(img, nd - 2, nd - 1);
+		}
+
+		if (force5d) {
+			// pad the singletons that VirtualStackAdapter dropped, into their XYZCT slots
+			if (image.getNSlices() < 2) {
+				final int nd = img.numDimensions();
+				img = Views.moveAxis(Views.addDimension(img, 0, 0), nd, 2);
+			}
+
+			if (image.getNFrames() < 2)
+				img = Views.addDimension(img, 0, 0); // t is last in XYZCT already
+		}
+
+		return img;
+	}
+
+	/**
 	 * Some metadata styles require updating specified block sizes. 
 	 * In particular, some versions of OME-Zarr fix the number of dimensions
 	 * and require that they be in a particular order.
 	 * <p>
 	 * In those cases, this method proves
-	 * 
-	 * 
+	 *
+	 *
 	 * @param size
 	 * @return
 	 */
@@ -1167,12 +1327,10 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 				// make a 4d image in order XYZT
 				channelImg = Views.permute(Views.addDimension(channelImg, 0, 0), 2, 3);
-				
-				// also need to update baseResoltuion
-				double[] resolutionWithT = new double[baseResolution.length + 1];
-				System.arraycopy(baseResolution, 0, resolutionWithT, 0, baseResolution.length);
-				resolutionWithT[baseResolution.length] = 1.0;
-				baseResolution = resolutionWithT;
+
+				// also need to update baseResolution and baseTranslation
+				baseResolution = addDimension( baseResolution, 1.0 );
+				baseTranslation = addDimension( baseTranslation, 0.0 );
 			}
 
 			channels.add(channelImg);
@@ -1185,7 +1343,21 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 		return channels;
 	}
-	
+
+	/**
+	 * Returns a new array containing the values in params
+	 *
+	 * @param params original array
+	 * @param value  to be appended
+	 * @return new array
+	 */
+	private static double[] addDimension( double[] params, double value ) {
+		double[] paramsNewDim = new double[params.length + 1];
+		System.arraycopy(params, 0, paramsNewDim, 0, params.length);
+		paramsNewDim[params.length] = value;
+		return paramsNewDim;
+	}
+
 	protected <T extends RealType<T> & NativeType<T>, M extends N5DatasetMetadata> Pair<RandomAccessibleInterval<T>,M> padTo5d(
 			RandomAccessibleInterval<T> img, M metadata) {
 
@@ -1193,11 +1365,11 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 		return new ValuePair<>(img, metadata);
 	}
-	
+
 	@SuppressWarnings("unchecked")
 	@Nullable
 	protected <M extends N5DatasetMetadata> M metadata5dCopy(@Nullable final M metadata) {
-		
+
 		if (metadata == null)
 			return metadata;
 
@@ -1207,7 +1379,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 					metadataStyle.equals(N5Importer.MetadataOmeZarrV04Key) ||
 					metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key)) &&
 				metadata instanceof NgffSingleScaleAxesMetadata) {
-			
+
 			final NgffSingleScaleAxesMetadata ngffMeta = (NgffSingleScaleAxesMetadata)metadata;
 			return (M)new NgffSingleScaleAxesMetadata(ngffMeta.getPath(),
 					ngffMeta.getScale(), ngffMeta.getTranslation(),
@@ -1253,7 +1425,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 					metadataStyle.equals(N5Importer.MetadataOmeZarrV04Key) ||
 					metadataStyle.equals(N5Importer.MetadataOmeZarrV05Key)) &&
 				metadata instanceof NgffSingleScaleAxesMetadata) {
-			
+
 			final NgffSingleScaleAxesMetadata ngffMeta = (NgffSingleScaleAxesMetadata)metadata;
 			return (M)new NgffSingleScaleAxesMetadata(ngffMeta.getPath(),
 					ngffMeta.getScale(), ngffMeta.getTranslation(),
@@ -1340,7 +1512,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 				}
 		}
 	}
-	
+
 
 	protected N5SingleScaleMetadata buildN5VMetadata(
 			final String path,
@@ -1427,8 +1599,10 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 				path,
 				resolution,
 				translation,
+				ngffVersion(),
 				baseMetadata.getAxes(),
-				baseMetadata.getAttributes());
+				baseMetadata.getAttributes(),
+				null);
 	}
 
 	/**
@@ -1481,18 +1655,53 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		return threadPool;
 	}
 
+	private boolean reportWriteTime() {
+
+		// only set if set method was not called
+		if( reportWriteTime == null ) {
+			if( prefs != null )
+				reportWriteTime = prefs.getBoolean( N5ScalePyramidExporter.class, IJ_PROPERTY_REPORT_WRITE_TIME, false );
+			else
+				reportWriteTime = false;
+		}
+		return reportWriteTime;
+	}
+
 	private boolean validateParameters(long[] dimensions, double[] resolution) {
 
 		String message = "";
 		boolean success = true;
-		
+
 		int[] singletonDimensions = null;
 		boolean[] useIsotropicSizing = null;
 		if (isOmeZarr()) {
-			// OME-Zarr is the only such format now
-			// the channel dimension is a singleton at index 3
-			singletonDimensions = new int[]{3};
-			useIsotropicSizing = new boolean[]{true, true, true, false, false};
+			// OME-Zarr is the only such format now.
+			// The axis order written is x, y, [z], [c], [t] - force5d keeps every axis,
+			// otherwise singletons are dropped (see Ngff5dToImagePlus). So the channel
+			// is not always at index 3: a 2d multi-channel image is xyc, and an RGB
+			// photo split into colour components is the common case of that. Only the
+			// spatial axes are downsampled; the channel chunk is a singleton.
+			final boolean hasZ = force5d || image.getNSlices() > 1;
+			final boolean hasC = force5d || ImageplusMetadata.numChannels(image) > 1;
+			final boolean hasT = force5d || image.getNFrames() > 1;
+
+			final int nd = 2 + (hasZ ? 1 : 0) + (hasC ? 1 : 0) + (hasT ? 1 : 0);
+			if (nd == dimensions.length) {
+				useIsotropicSizing = new boolean[nd];
+				int d = 0;
+				useIsotropicSizing[d++] = true; // x
+				useIsotropicSizing[d++] = true; // y
+				if (hasZ)
+					useIsotropicSizing[d++] = true; // z
+
+				if (hasC) {
+					singletonDimensions = new int[]{d};
+					useIsotropicSizing[d++] = false; // c
+				}
+
+				if (hasT)
+					useIsotropicSizing[d] = false; // t
+			}
 		}
 
 		BlockSizeParser blkParser = new BlockSizeParser(dimensions, singletonDimensions, resolution, useIsotropicSizing);
@@ -1500,7 +1709,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 		parser.setDownsamplingPolicy(DOWNSAMPLE_POLICY.Aggressive);
 
 		BlockSizeParsers.BlockSizeParser shardParser = new BlockSizeParser(dimensions, null, null, null);
-		
+
 		try {
 			baseBlockSizes = parser.parse(chunkSizeArg);
 
@@ -1539,7 +1748,7 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 			final String dataset,
 			final Compression compression, final M metadata)
 			throws IOException, InterruptedException, ExecutionException {
-		
+
 		final RandomAccessibleInterval<T> image = finalizeScaleImage(imageArg);
 
 		// Here, either allowing overwrite, or not allowing, but the dataset does not exist.
@@ -1573,7 +1782,10 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 			}
 
 			final DatasetAttributes attrs = n5.createDataset(dataset, datasetAttributes);
+
+			final long startTime = System.currentTimeMillis();
 			N5Utils.saveBlock(image, n5, dataset, attrs);
+			reportWriteTime(startTime, attrs);
 		}
 		else {
 
@@ -1591,7 +1803,10 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 			final int nd = image.numDimensions();
 			final DatasetAttributes attributes = n5.createDataset(dataset, datasetAttributes);
+
+			final long startTime = System.currentTimeMillis();
 			N5Utils.saveBlock(image, n5, dataset, attributes, new long[nd], threadPool);
+			reportWriteTime(startTime, attributes);
 		}
 
 		threadPool.shutdown();
@@ -1599,13 +1814,22 @@ public class N5ScalePyramidExporter extends ContextCommand implements WindowList
 
 		return true;
 	}
-	
-	
+
+	private void reportWriteTime(long startTime, final DatasetAttributes attrs) {
+
+		if (reportWriteTime) {
+			final long endTime = System.currentTimeMillis();
+			System.out.format("Wrote %s in %d ms\n",
+					Arrays.toString(attrs.getDimensions()),
+					(endTime - startTime));
+		}
+	}
+
 	private <T extends RealType<T> & NativeType<T>, M extends N5Metadata> RandomAccessibleInterval<T> 
 		finalizeScaleImage(final RandomAccessibleInterval<T> image ) {
-		
+
 		RandomAccessibleInterval<T> out = image;
-		if (is5dMetadata()) {
+		if (force5d && is5dMetadata()) {
 			while (out.numDimensions() < 5)
 				out = Views.addDimension(out, 0, 0);
 		}
